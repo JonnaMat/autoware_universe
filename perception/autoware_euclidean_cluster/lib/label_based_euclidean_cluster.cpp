@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -56,9 +57,9 @@ struct SplitResult
   pcl::PointCloud<PointXYZCPE> segment_points;
 };
 
-/// @brief Convert an input message into a `PointXYZCPE` cloud.
-/// @return The converted points, or an error message when the input is not a `PointXYZCPE` cloud.
-tl::expected<pcl::PointCloud<PointXYZCPE>, std::string> from_ros_msg(
+/// @brief Check that the input is a densely packed `PointXYZCPE` cloud.
+/// @return The number of points, or an error message when the input is not such a cloud.
+tl::expected<std::size_t, std::string> check_xyzcpe_layout(
   const sensor_msgs::msg::PointCloud2 & input)
 {
   // The cloud is additionally required to be densely packed, because pcl::fromROSMsg() sizes its
@@ -75,9 +76,21 @@ tl::expected<pcl::PointCloud<PointXYZCPE>, std::string> from_ros_msg(
         "(expected a point_step of " +
         std::to_string(sizeof(PointXYZCPE)) + " bytes and matching row_step/data sizes)"));
   }
+  return num_points;
+}
+
+/// @brief Convert an input message into a `PointXYZCPE` cloud.
+/// @return The converted points, or an error message when the input is not a `PointXYZCPE` cloud.
+tl::expected<pcl::PointCloud<PointXYZCPE>, std::string> from_ros_msg(
+  const sensor_msgs::msg::PointCloud2 & input)
+{
+  const auto num_points = check_xyzcpe_layout(input);
+  if (!num_points) {
+    return tl::unexpected(num_points.error());
+  }
 
   pcl::PointCloud<PointXYZCPE> points;
-  if (num_points > 0) {
+  if (*num_points > 0) {
     // pcl::fromROSMsg() takes the address of the first point of its output unconditionally, so it
     // must not be called for an empty cloud.
     pcl::fromROSMsg(input, points);
@@ -118,6 +131,67 @@ SplitResult split_pointcloud(
   }
 
   return result;
+}
+
+/// @brief Read point `i` of a cloud that passed check_xyzcpe_layout(). For this layout
+/// pcl::fromROSMsg() copies each point as one block of point_step bytes, so this is the point it
+/// produces.
+PointXYZCPE read_point(const sensor_msgs::msg::PointCloud2 & input, const std::size_t i)
+{
+  PointXYZCPE point;
+  std::memcpy(&point, &input.data[i * sizeof(PointXYZCPE)], sizeof(PointXYZCPE));
+  return point;
+}
+
+/// @brief Whether split_pointcloud() puts the point into the segments cloud.
+bool is_segment_point(const PointXYZCPE & point, const float min_probability)
+{
+  namespace utils = autoware::object_recognition_utils;
+  if (point.probability < min_probability) {
+    return false;
+  }
+  const auto classification = static_cast<point_types::PointCloudClassification>(point.class_id);
+  return !utils::try_into_object(classification);
+}
+
+/// @brief The object buckets of split_pointcloud(), read from the message in place.
+/// @return The number of segment points (which are not copied).
+std::size_t split_objects_in_place(
+  const sensor_msgs::msg::PointCloud2 & input, const std::size_t num_points,
+  const float min_probability,
+  std::unordered_map<std::uint8_t, pcl::PointCloud<PointXYZCPE>> & object_points)
+{
+  namespace utils = autoware::object_recognition_utils;
+  std::size_t segment_count = 0;
+  for (std::size_t i = 0; i < num_points; ++i) {
+    const PointXYZCPE point = read_point(input, i);
+    if (point.probability < min_probability) {
+      continue;
+    }
+    const auto classification = static_cast<point_types::PointCloudClassification>(point.class_id);
+    const auto object_label = utils::try_into_object(classification);
+    if (object_label) {
+      object_points[*object_label].push_back(point);
+    } else {
+      ++segment_count;
+    }
+  }
+  return segment_count;
+}
+
+/// @brief The metadata of the segments cloud as process() sets it with pcl::toROSMsg().
+sensor_msgs::msg::PointCloud2 segments_metadata(
+  const sensor_msgs::msg::PointCloud2 & input, const std::size_t num_points)
+{
+  // from_ros_msg() leaves a default cloud for an empty input; otherwise pcl::fromROSMsg() takes
+  // is_dense from the input
+  pcl::PointCloud<PointXYZCPE> metadata;
+  if (num_points > 0) {
+    metadata.is_dense = input.is_dense == 1;
+  }
+  sensor_msgs::msg::PointCloud2 msg;
+  pcl::toROSMsg(metadata, msg);  // no points: fields, point_step, height 1, is_dense
+  return msg;
 }
 
 /// @brief Compute the average semantic probability for one clustered object instance.
@@ -249,9 +323,58 @@ LabelBasedEuclideanCluster::result_t LabelBasedEuclideanCluster::process(
   auto split_points = split_pointcloud(*points, min_probability_);
   pcl::toROSMsg(split_points.segment_points, output.segments);
 
+  output.objects = build_objects(split_points.object_points);
+  return output;
+}
+
+LabelBasedEuclideanCluster::objects_result_t LabelBasedEuclideanCluster::process_objects(
+  const sensor_msgs::msg::PointCloud2 & input_msg)
+{
+  const auto num_points = check_xyzcpe_layout(input_msg);
+  if (!num_points) {
+    return tl::unexpected(num_points.error());
+  }
+
+  ObjectsOutput output;
+  std::unordered_map<std::uint8_t, pcl::PointCloud<PointXYZCPE>> object_points;
+  output.segment_point_count =
+    split_objects_in_place(input_msg, *num_points, min_probability_, object_points);
+  output.segments_metadata = segments_metadata(input_msg, *num_points);
+  output.objects = build_objects(object_points);
+  return output;
+}
+
+void LabelBasedEuclideanCluster::fill_segments(
+  const sensor_msgs::msg::PointCloud2 & input_msg, const ObjectsOutput & objects_output,
+  sensor_msgs::msg::PointCloud2 & segments) const
+{
+  const auto & metadata = objects_output.segments_metadata;
+  segments.height = metadata.height;
+  segments.fields = metadata.fields;
+  segments.is_bigendian = metadata.is_bigendian;
+  segments.point_step = metadata.point_step;
+  segments.is_dense = metadata.is_dense;
+  segments.data.clear();
+  segments.data.reserve(objects_output.segment_point_count * sizeof(PointXYZCPE));
+  const std::size_t num_points = input_msg.data.size() / sizeof(PointXYZCPE);
+  for (std::size_t i = 0; i < num_points; ++i) {
+    if (is_segment_point(read_point(input_msg, i), min_probability_)) {
+      const auto * begin = &input_msg.data[i * sizeof(PointXYZCPE)];
+      segments.data.insert(segments.data.end(), begin, begin + sizeof(PointXYZCPE));
+    }
+  }
+  segments.width = static_cast<std::uint32_t>(segments.data.size() / sizeof(PointXYZCPE));
+  segments.row_step = static_cast<std::uint32_t>(segments.data.size());
+}
+
+DetectedObjects LabelBasedEuclideanCluster::build_objects(
+  const std::unordered_map<std::uint8_t, pcl::PointCloud<PointXYZCPE>> & object_points)
+{
+  DetectedObjects objects;
+
   // 3. Run per-label clustering and collect all cluster entries
   std::vector<ClusterEntry> all_entries;
-  for (const auto & [label, semantic_points] : split_points.object_points) {
+  for (const auto & [label, semantic_points] : object_points) {
     // Convert PointXYZCPE points to PointXYZ for clustering
     pcl::PointCloud<pcl::PointXYZ>::Ptr label_cloud(new pcl::PointCloud<pcl::PointXYZ>);
     pcl::copyPointCloud(semantic_points, *label_cloud);
@@ -313,10 +436,10 @@ LabelBasedEuclideanCluster::result_t LabelBasedEuclideanCluster::process(
     object.kinematics.orientation_availability =
       autoware_perception_msgs::msg::DetectedObjectKinematics::UNAVAILABLE;
 
-    output.objects.objects.push_back(std::move(object));
+    objects.objects.push_back(std::move(object));
   }
 
-  return output;
+  return objects;
 }
 
 }  // namespace autoware::euclidean_cluster

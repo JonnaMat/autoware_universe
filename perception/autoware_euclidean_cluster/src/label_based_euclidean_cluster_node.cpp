@@ -288,23 +288,32 @@ void LabelBasedEuclideanClusterNode::on_pointcloud(
 {
   stop_watch_ptr_->toc("processing_time", true);
 
-  // Process the point cloud using the core cluster
-  auto result = processor_->process(*input_msg);
+  // Cluster the objects; the input is read in place. This runs before any output message is
+  // borrowed: with Agnocast, every allocation of this thread goes to the shared memory while a
+  // loaned message is outstanding.
+  auto result = processor_->process_objects(*input_msg);
   if (!result) {
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 5000, "Skipping pointcloud: %s", result.error().c_str());
     return;
   }
 
-  auto output = std::move(result.value());
+  const auto & output = result.value();
+
+  // Build the segments cloud directly in its output message (loaned with Agnocast), and copy the
+  // objects into theirs: a message filled before the borrow would point to private memory.
+  auto segments_msg = ALLOCATE_OUTPUT_MESSAGE_UNIQUE(segments_pub_);
+  processor_->fill_segments(*input_msg, output, *segments_msg);
+  auto objects_msg = ALLOCATE_OUTPUT_MESSAGE_UNIQUE(objects_pub_);
+  *objects_msg = output.objects;
 
   // Populate ROS-specific fields
-  output.objects.header = input_msg->header;
-  output.segments.header = input_msg->header;
+  objects_msg->header = input_msg->header;
+  segments_msg->header = input_msg->header;
 
   // Publish the result
-  objects_pub_->publish(output.objects);
-  segments_pub_->publish(output.segments);
+  objects_pub_->publish(std::move(objects_msg));
+  segments_pub_->publish(std::move(segments_msg));
 
   // Handle timing and debug output
   if (debug_publisher_) {

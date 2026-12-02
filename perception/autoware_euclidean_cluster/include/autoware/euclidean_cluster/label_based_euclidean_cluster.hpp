@@ -17,12 +17,16 @@
 #include "autoware/euclidean_cluster/confusable_cluster_merger.hpp"
 #include "autoware/euclidean_cluster/euclidean_cluster_interface.hpp"
 
+#include <autoware/point_types/types.hpp>
 #include <autoware/shape_estimation/shape_estimator.hpp>
 #include <tl/expected.hpp>
 
 #include <autoware_perception_msgs/msg/detected_objects.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
+#include <pcl/point_cloud.h>
+
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -88,6 +92,32 @@ public:
   ///         input layout is not `autoware::point_types::PointXYZCPE`.
   [[nodiscard]] result_t process(const sensor_msgs::msg::PointCloud2 & input_msg);
 
+  /// @brief The objects of process(), and what fill_segments() needs to write the segments.
+  struct ObjectsOutput
+  {
+    autoware_perception_msgs::msg::DetectedObjects objects;
+    /// Number of points of the segments cloud.
+    std::size_t segment_point_count{0};
+    /// The segments cloud's fields, point_step, height, is_bigendian and is_dense as
+    /// pcl::toROSMsg() sets them in process(); no points.
+    sensor_msgs::msg::PointCloud2 segments_metadata;
+  };
+  using objects_result_t = tl::expected<ObjectsOutput, std::string>;
+
+  /// @brief process() without the segments cloud. The input is read in place (no PCL copy of the
+  /// whole cloud) and only the object points are copied, into their label buckets.
+  /// @return The same objects as process() (frame_id and timestamp not populated), or the same
+  ///         error.
+  [[nodiscard]] objects_result_t process_objects(const sensor_msgs::msg::PointCloud2 & input_msg);
+
+  /// @brief Write the segments cloud of process() into `segments` (for example a loaned message).
+  /// The bytes of the segment points are appended to a buffer reserved to the exact size. The
+  /// header is not written; the caller populates it.
+  /// @param input_msg The input that `objects_output` was computed from.
+  void fill_segments(
+    const sensor_msgs::msg::PointCloud2 & input_msg, const ObjectsOutput & objects_output,
+    sensor_msgs::msg::PointCloud2 & segments) const;
+
 private:
   float min_probability_;
   ShapePolicy shape_policy_;
@@ -97,6 +127,11 @@ private:
   std::shared_ptr<autoware::shape_estimation::ShapeEstimator> shape_estimator_;
   std::vector<ConfusableLabelGroup> confusable_groups_;
   std::unordered_map<std::uint8_t, std::size_t> label_to_group_idx_;
+
+  /// @brief Steps 3-5 of process(): per-label clustering, confusable merge, shape estimation.
+  autoware_perception_msgs::msg::DetectedObjects build_objects(
+    const std::unordered_map<std::uint8_t, pcl::PointCloud<autoware::point_types::PointXYZCPE>> &
+      object_points);
 
   /// @brief Return the cluster executer for the given label, or default if no override exists.
   EuclideanClusterInterface & get_cluster_executer(std::uint8_t label) const;
