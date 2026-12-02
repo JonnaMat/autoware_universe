@@ -210,18 +210,20 @@ protected:
     std::unordered_map<PolarVoxelIndex, GeometricShannonMetrics, PolarVoxelIndexHash>;
   using PointVoxelInfoVector = std::vector<std::optional<PointVoxelInfo>>;
   using ValidPointsMask = std::vector<bool>;
+  // Counts entry of each point's voxel (nullptr for a point without voxel info). Pointers to
+  // unordered_map elements stay valid when the map rehashes.
+  using PointVoxelCountsVector = std::vector<const VoxelPointCounts *>;
 
   void filter(
     const PointCloud2ConstPtr & input, const IndicesPtr & indices, PointCloud2 & output) override;
 
   PointVoxelInfoVector collect_voxel_info(const PointCloud2 & input);
-  VoxelPointCountMap count_voxel_points(const PointVoxelInfoVector & point_voxel_info) const;
-  VoxelIndexSet determine_valid_voxels_simple(const VoxelPointCountMap & voxel_point_counts) const;
-  VoxelIndexSet determine_valid_voxels_with_return_types(
-    const VoxelPointCountMap & voxel_point_counts) const;
-  VoxelIndexSet determine_valid_voxels(const VoxelPointCountMap & voxel_point_counts) const;
+  VoxelPointCountMap count_voxel_points(
+    const PointVoxelInfoVector & point_voxel_info, PointVoxelCountsVector & point_counts) const;
+  bool is_voxel_valid(const VoxelPointCounts & counts) const;
   ValidPointsMask create_valid_points_mask(
-    const PointVoxelInfoVector & point_voxel_info, const VoxelIndexSet & valid_voxels) const;
+    const PointVoxelInfoVector & point_voxel_info,
+    const PointVoxelCountsVector & point_counts) const;
   static void create_filtered_output(
     const PointCloud2 & input, const ValidPointsMask & valid_points_mask, PointCloud2 & output);
   void publish_noise_cloud(
@@ -243,10 +245,6 @@ protected:
 
   std::optional<PointVoxelInfo> process_cartesian_point(
     float x, float y, float z, uint8_t intensity, uint8_t return_type) const;
-
-  template <typename Predicate>
-  VoxelIndexSet determine_valid_voxels_generic(
-    const VoxelPointCountMap & voxel_point_counts, Predicate predicate) const;
 
   std::optional<PolarCoordinate> extract_polar_from_dae(
     float distance, float azimuth, float elevation) const;
@@ -356,11 +354,13 @@ protected:
   bool has_sufficient_radius(const PolarCoordinate & polar) const;
   GeometricMetricsMap calculate_geometric_shannon_metrics_by_voxel(
     const PointCloud2 & input, const PointVoxelInfoVector & point_voxel_info,
-    const VoxelPointCountMap & voxel_point_counts) const;
+    const PointVoxelCountsVector & point_counts, size_t voxel_count) const;
 
   // Point validation helper methods for mask creation
   bool is_point_valid_for_mask(
-    const std::optional<PointVoxelInfo> & optional_info, const VoxelIndexSet & valid_voxels) const;
+    const std::optional<PointVoxelInfo> & optional_info, const VoxelPointCounts * counts) const;
+  // Reused across frames by filter()
+  PointVoxelCountsVector point_counts_buffer_;
   bool passes_secondary_return_filter(bool is_primary) const;
 
 private:

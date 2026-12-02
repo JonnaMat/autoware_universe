@@ -260,18 +260,18 @@ void PolarVoxelOutlierFilterComponent::filter(
   // Phase 2: Collect voxel information (unified for both formats)
   auto point_voxel_info = collect_voxel_info(*input);
 
-  // Phase 3: Count points and validate voxels (mode-dependent logic)
-  auto voxel_point_counts = count_voxel_points(point_voxel_info);
-  auto valid_voxels = determine_valid_voxels(voxel_point_counts);
+  // Phase 3: Count points per voxel (one map lookup per point; the entry is kept per point)
+  auto & point_counts = point_counts_buffer_;
+  auto voxel_point_counts = count_voxel_points(point_voxel_info, point_counts);
 
-  // Phase 4: Create valid points mask
-  auto valid_points_mask = create_valid_points_mask(point_voxel_info, valid_voxels);
+  // Phase 4: Create valid points mask (voxel validation is mode-dependent)
+  auto valid_points_mask = create_valid_points_mask(point_voxel_info, point_counts);
 
   GeometricMetricsMap geometric_metrics;
   const bool needs_geometric_metrics = use_return_type_classification_ || publish_noise_cloud_;
   if (needs_geometric_metrics) {
-    geometric_metrics =
-      calculate_geometric_shannon_metrics_by_voxel(*input, point_voxel_info, voxel_point_counts);
+    geometric_metrics = calculate_geometric_shannon_metrics_by_voxel(
+      *input, point_voxel_info, point_counts, voxel_point_counts.size());
   }
 
   // Phase 5: Create output (normal or empty based on mode)
@@ -398,20 +398,6 @@ std::optional<PointVoxelInfo> PolarVoxelOutlierFilterComponent::process_cartesia
     polar_opt->radius, polar_opt->azimuth, polar_opt->elevation, intensity, return_type);
 }
 
-template <typename Predicate>
-PolarVoxelOutlierFilterComponent::VoxelIndexSet
-PolarVoxelOutlierFilterComponent::determine_valid_voxels_generic(
-  const VoxelPointCountMap & voxel_point_counts, Predicate predicate) const
-{
-  VoxelIndexSet valid_voxels;
-  for (const auto & [voxel_idx, counts] : voxel_point_counts) {
-    if (predicate(counts)) {
-      valid_voxels.insert(voxel_idx);
-    }
-  }
-  return valid_voxels;
-}
-
 bool PolarVoxelOutlierFilterComponent::is_point_primary(uint8_t return_type) const
 {
   if (!use_return_type_classification_) {
@@ -429,12 +415,12 @@ bool PolarVoxelOutlierFilterComponent::meets_intensity_threshold(uint8_t intensi
 
 PolarVoxelOutlierFilterComponent::ValidPointsMask
 PolarVoxelOutlierFilterComponent::create_valid_points_mask(
-  const PointVoxelInfoVector & point_voxel_info, const VoxelIndexSet & valid_voxels) const
+  const PointVoxelInfoVector & point_voxel_info, const PointVoxelCountsVector & point_counts) const
 {
   ValidPointsMask valid_points_mask(point_voxel_info.size(), false);
 
   for (size_t i = 0; i < point_voxel_info.size(); ++i) {
-    if (is_point_valid_for_mask(point_voxel_info[i], valid_voxels)) {
+    if (is_point_valid_for_mask(point_voxel_info[i], point_counts[i])) {
       valid_points_mask[i] = true;
     }
   }
@@ -443,7 +429,7 @@ PolarVoxelOutlierFilterComponent::create_valid_points_mask(
 }
 
 bool PolarVoxelOutlierFilterComponent::is_point_valid_for_mask(
-  const std::optional<PointVoxelInfo> & optional_info, const VoxelIndexSet & valid_voxels) const
+  const std::optional<PointVoxelInfo> & optional_info, const VoxelPointCounts * counts) const
 {
   if (!optional_info.has_value()) {
     return false;
@@ -451,7 +437,8 @@ bool PolarVoxelOutlierFilterComponent::is_point_valid_for_mask(
 
   const auto & info = *optional_info;
 
-  if (!valid_voxels.count(info.voxel_idx)) {
+  // counts is the entry of the point's voxel (set for every point with voxel info)
+  if (!is_voxel_valid(*counts)) {
     return false;
   }
 
@@ -844,10 +831,10 @@ PolarVoxelOutlierFilterComponent::GeometricStatsAccumulator::calculate_metrics()
 PolarVoxelOutlierFilterComponent::GeometricMetricsMap
 PolarVoxelOutlierFilterComponent::calculate_geometric_shannon_metrics_by_voxel(
   const PointCloud2 & input, const PointVoxelInfoVector & point_voxel_info,
-  const VoxelPointCountMap & voxel_point_counts) const
+  const PointVoxelCountsVector & point_counts, const size_t voxel_count) const
 {
   GeometricStatsMap geometric_stats;
-  geometric_stats.reserve(voxel_point_counts.size());
+  geometric_stats.reserve(voxel_count);
 
   sensor_msgs::PointCloud2ConstIterator<float> iter_x(input, "x");
   sensor_msgs::PointCloud2ConstIterator<float> iter_y(input, "y");
@@ -860,8 +847,7 @@ PolarVoxelOutlierFilterComponent::calculate_geometric_shannon_metrics_by_voxel(
     }
 
     // Entropy and anisotropy are calculated only for visibility-range voxels to save computation.
-    const auto count_it = voxel_point_counts.find(info_opt->voxel_idx);
-    if (count_it == voxel_point_counts.end() || !count_it->second.is_in_visibility_range) {
+    if (!point_counts[i]->is_in_visibility_range) {
       continue;
     }
 
@@ -879,19 +865,24 @@ PolarVoxelOutlierFilterComponent::calculate_geometric_shannon_metrics_by_voxel(
 
 PolarVoxelOutlierFilterComponent::VoxelPointCountMap
 PolarVoxelOutlierFilterComponent::count_voxel_points(
-  const PointVoxelInfoVector & point_voxel_info) const
+  const PointVoxelInfoVector & point_voxel_info, PointVoxelCountsVector & point_counts) const
 {
   VoxelPointCountMap voxel_point_counts;
-  for (const auto & info_opt : point_voxel_info) {
+  point_counts.assign(point_voxel_info.size(), nullptr);
+  for (size_t i = 0; i < point_voxel_info.size(); ++i) {
+    const auto & info_opt = point_voxel_info[i];
     if (info_opt.has_value()) {
       const auto & info = info_opt.value();
-      voxel_point_counts[info.voxel_idx].intensity_sum += info.intensity;
+      // the only lookup of this point; inserts the voxel at its first point
+      VoxelPointCounts & counts = voxel_point_counts[info.voxel_idx];
+      point_counts[i] = &counts;
+      counts.intensity_sum += info.intensity;
       if (info.is_primary) {
-        voxel_point_counts[info.voxel_idx].primary_count++;
+        counts.primary_count++;
       } else {
-        voxel_point_counts[info.voxel_idx].secondary_return_count++;
+        counts.secondary_return_count++;
         if (info.meets_intensity_threshold) {
-          voxel_point_counts[info.voxel_idx].secondary_count++;
+          counts.secondary_count++;
         }
       }
     }
@@ -912,14 +903,14 @@ PolarVoxelOutlierFilterComponent::count_voxel_points(
   };
 
   // Add range information for visibility calculation
-  for (const auto & [voxel_idx, counts] : voxel_point_counts) {
+  for (auto & [voxel_idx, counts] : voxel_point_counts) {
     // Calculate the maximum radius for this voxel
     double voxel_max_radius = (voxel_idx.radius_idx + 1) * radial_resolution_m_;
     double voxel_min_azimuth = (voxel_idx.azimuth_idx) * azimuth_resolution_rad_;
     double voxel_max_azimuth = (voxel_idx.azimuth_idx + 1) * azimuth_resolution_rad_;
     double voxel_min_elevation = (voxel_idx.elevation_idx) * elevation_resolution_rad_;
     double voxel_max_elevation = (voxel_idx.elevation_idx + 1) * elevation_resolution_rad_;
-    voxel_point_counts[voxel_idx].is_in_visibility_range =
+    counts.is_in_visibility_range =
       voxel_max_radius <= visibility_estimation_max_range_m_ &&
       within_azimuth_range(
         voxel_min_azimuth, voxel_max_azimuth, visibility_estimation_min_azimuth_rad_,
@@ -1067,37 +1058,14 @@ void PolarVoxelOutlierFilterComponent::update_publish_low_visibility_voxels(
   }
 }
 
-PolarVoxelOutlierFilterComponent::VoxelIndexSet
-PolarVoxelOutlierFilterComponent::determine_valid_voxels(
-  const VoxelPointCountMap & voxel_point_counts) const
+bool PolarVoxelOutlierFilterComponent::is_voxel_valid(const VoxelPointCounts & counts) const
 {
   if (use_return_type_classification_) {
-    return determine_valid_voxels_with_return_types(voxel_point_counts);
-  } else {
-    return determine_valid_voxels_simple(voxel_point_counts);
+    return counts.meets_primary_threshold(voxel_points_threshold_) &&
+           counts.meets_secondary_threshold(secondary_noise_threshold_);
   }
-}
-
-PolarVoxelOutlierFilterComponent::VoxelIndexSet
-PolarVoxelOutlierFilterComponent::determine_valid_voxels_simple(
-  const VoxelPointCountMap & voxel_point_counts) const
-{
-  return determine_valid_voxels_generic(
-    voxel_point_counts, [this](const VoxelPointCounts & counts) {
-      size_t total = counts.primary_count + counts.secondary_count;
-      return total >= static_cast<size_t>(voxel_points_threshold_);
-    });
-}
-
-PolarVoxelOutlierFilterComponent::VoxelIndexSet
-PolarVoxelOutlierFilterComponent::determine_valid_voxels_with_return_types(
-  const VoxelPointCountMap & voxel_point_counts) const
-{
-  return determine_valid_voxels_generic(
-    voxel_point_counts, [this](const VoxelPointCounts & counts) {
-      return counts.meets_primary_threshold(voxel_points_threshold_) &&
-             counts.meets_secondary_threshold(secondary_noise_threshold_);
-    });
+  size_t total = counts.primary_count + counts.secondary_count;
+  return total >= static_cast<size_t>(voxel_points_threshold_);
 }
 
 void PolarVoxelOutlierFilterComponent::setup_output_header(
