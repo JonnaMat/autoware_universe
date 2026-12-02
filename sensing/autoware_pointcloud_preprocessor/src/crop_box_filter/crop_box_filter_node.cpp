@@ -141,8 +141,9 @@ void CropBoxFilterComponent::faster_filter(
   int y_offset = input->fields[pcl::getFieldIndex(*input, "y")].offset;
   int z_offset = input->fields[pcl::getFieldIndex(*input, "z")].offset;
 
-  output.data.resize(input->data.size());
-  size_t output_size = 0;
+  // reserve instead of resize: no zero fill of the whole input size, the kept points are appended
+  output.data.clear();
+  output.data.reserve(input->data.size());
 
   int skipped_count = 0;
 
@@ -167,15 +168,15 @@ void CropBoxFilterComponent::faster_filter(
                            point[1] > param_.min_y && point[1] < param_.max_y &&
                            point[0] > param_.min_x && point[0] < param_.max_x;
     if ((!param_.negative && point_is_inside) || (param_.negative && !point_is_inside)) {
-      memcpy(&output.data[output_size], &input->data[global_offset], input->point_step);
+      const size_t output_size = output.data.size();
+      const auto * input_point = &input->data[global_offset];
+      output.data.insert(output.data.end(), input_point, input_point + input->point_step);
 
       if (transform_info.need_transform) {
         std::memcpy(&output.data[output_size + x_offset], &point[0], sizeof(float));
         std::memcpy(&output.data[output_size + y_offset], &point[1], sizeof(float));
         std::memcpy(&output.data[output_size + z_offset], &point[2], sizeof(float));
       }
-
-      output_size += input->point_step;
     }
   }
 
@@ -184,8 +185,6 @@ void CropBoxFilterComponent::faster_filter(
       get_logger(), *get_clock(), 1000, "%d points contained NaN values and have been ignored",
       skipped_count);
   }
-
-  output.data.resize(output_size);
 
   // Note that tf_input_orig_frame_ is the input frame, while tf_input_frame_ is the frame of the
   // crop box
