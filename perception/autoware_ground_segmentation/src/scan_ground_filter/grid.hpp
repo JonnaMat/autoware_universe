@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -149,6 +150,7 @@ public:
 
     // initialize and resize cells
     cells_.clear();
+    occupied_cells_.clear();
     cells_.resize(radial_idx_offsets_.back() + azimuth_grids_per_radial_.back());
 
     // set cell geometry
@@ -175,9 +177,19 @@ public:
     }
     const size_t grid_idx_idx = static_cast<size_t>(grid_idx);
 
-    // add the point to the cell
-    cells_[grid_idx_idx].point_list_.emplace_back(Point{point_idx, radius, z});
+    // add the point to the cell; remember the cell the first time it receives a point
+    auto & point_list = cells_[grid_idx_idx].point_list_;
+    if (point_list.empty()) {
+      occupied_cells_.push_back(grid_idx);
+    }
+    point_list.emplace_back(Point{point_idx, radius, z});
   }
+
+  // cells that received points since the last reset, ascending after sortOccupiedCells()
+  const std::vector<int> & getOccupiedCells() const { return occupied_cells_; }
+
+  // the cells are processed in ascending index order, as a loop over all cells visits them
+  void sortOccupiedCells() { std::sort(occupied_cells_.begin(), occupied_cells_.end()); }
 
   size_t getGridSize() const { return cells_.size(); }
 
@@ -202,6 +214,25 @@ public:
       cell.is_ground_initialized_ = false;
       cell.has_ground_ = false;
     }
+    occupied_cells_.clear();
+  }
+
+  // resetCells() for the cells that received points in the previous frame. Only those cells can
+  // hold points or set flags: the flags are written only while processing non-empty cells. The
+  // ground statistics (avg_height_, ...) are not reset by resetCells() either.
+  void resetOccupiedCells()
+  {
+    std::unique_ptr<ScopedTimeTrack> st_ptr;
+    if (time_keeper_) st_ptr = std::make_unique<ScopedTimeTrack>(__func__, *time_keeper_);
+
+    for (const int idx : occupied_cells_) {
+      Cell & cell = cells_[idx];
+      cell.point_list_.clear();  // keeps the capacity: the per-cell buffers are reused
+      cell.is_processed_ = false;
+      cell.is_ground_initialized_ = false;
+      cell.has_ground_ = false;
+    }
+    occupied_cells_.clear();
   }
 
   void setGridConnections()
@@ -221,6 +252,50 @@ public:
         cell.scan_grid_root_idx_ = prev_cell.scan_grid_root_idx_;
       }
       // if the grid root idx reaches -1, finish the search
+    }
+  }
+
+  // setGridConnections() for the occupied cells only (call sortOccupiedCells() first). The
+  // scan-grid root is read only for non-empty cells: the cell being processed and the roots
+  // along its chain, which are non-empty by construction. setGridConnections() gives
+  //   root(c) = prev(c)        if prev(c) < 0 or cell prev(c) is non-empty
+  //           = root(prev(c))  otherwise,
+  // the nearest non-empty cell on the prev chain. The same recursion is evaluated here, walking
+  // the empty cells of the chain once per frame and memoizing their root.
+  void setOccupiedGridConnections()
+  {
+    std::unique_ptr<ScopedTimeTrack> st_ptr;
+    if (time_keeper_) st_ptr = std::make_unique<ScopedTimeTrack>(__func__, *time_keeper_);
+
+    if (empty_cell_root_.size() != cells_.size()) {
+      empty_cell_root_.assign(cells_.size(), -1);
+      empty_cell_root_frame_.assign(cells_.size(), 0U);
+      frame_id_ = 0U;
+    }
+    if (++frame_id_ == 0U) {
+      // wrapped around: invalidate every memo entry
+      std::fill(empty_cell_root_frame_.begin(), empty_cell_root_frame_.end(), 0U);
+      frame_id_ = 1U;
+    }
+
+    for (const int idx : occupied_cells_) {
+      Cell & cell = cells_[idx];
+      chain_.clear();
+      int root = cell.prev_grid_idx_;
+      while (root >= 0) {
+        if (!cells_[root].isEmpty()) break;  // nearest non-empty cell on the chain
+        if (empty_cell_root_frame_[root] == frame_id_) {
+          root = empty_cell_root_[root];  // the root of this empty cell is known
+          break;
+        }
+        chain_.push_back(root);
+        root = cells_[root].prev_grid_idx_;
+      }
+      for (const int empty_idx : chain_) {
+        empty_cell_root_[empty_idx] = root;
+        empty_cell_root_frame_[empty_idx] = frame_id_;
+      }
+      cell.scan_grid_root_idx_ = root;
     }
   }
 
@@ -247,6 +322,13 @@ private:
 
   // list of cells
   std::vector<Cell> cells_;
+
+  // occupied-cell bookkeeping (resetOccupiedCells / setOccupiedGridConnections)
+  std::vector<int> occupied_cells_;
+  std::vector<int> empty_cell_root_;
+  std::vector<uint32_t> empty_cell_root_frame_;
+  uint32_t frame_id_ = 0U;
+  std::vector<int> chain_;
 
   // debug information
   std::shared_ptr<autoware_utils::TimeKeeper> time_keeper_;

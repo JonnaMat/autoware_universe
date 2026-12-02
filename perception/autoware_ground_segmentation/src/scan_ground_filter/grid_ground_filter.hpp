@@ -194,6 +194,10 @@ private:
   // grid data
   std::unique_ptr<Grid> grid_ptr_;
 
+  // per-cell buffers, reused across cells and frames
+  PointsCentroid ground_bin_buffer_;
+  std::vector<int> grid_idcs_buffer_;
+
   // debug information
   std::shared_ptr<autoware_utils::TimeKeeper> time_keeper_;
 

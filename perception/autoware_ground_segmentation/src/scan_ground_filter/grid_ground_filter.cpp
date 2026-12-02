@@ -49,7 +49,8 @@ void GridGroundFilter::preprocess()
   if (time_keeper_) st_ptr = std::make_unique<ScopedTimeTrack>(__func__, *time_keeper_);
 
   // eliminate empty cells from connection for efficiency
-  grid_ptr_->setGridConnections();
+  grid_ptr_->sortOccupiedCells();
+  grid_ptr_->setOccupiedGridConnections();
 }
 
 // recursive search for the ground grid cell close to the grid origin
@@ -132,9 +133,9 @@ void GridGroundFilter::initializeGround(pcl::PointIndices & out_no_ground_indice
   std::unique_ptr<ScopedTimeTrack> st_ptr;
   if (time_keeper_) st_ptr = std::make_unique<ScopedTimeTrack>(__func__, *time_keeper_);
 
-  const auto grid_size = grid_ptr_->getGridSize();
-  // loop over grid cells
-  for (size_t idx = 0; idx < grid_size; idx++) {
+  // loop over the cells that received points, in ascending index order (as a loop over all
+  // cells, which skips the empty ones)
+  for (const int idx : grid_ptr_->getOccupiedCells()) {
     auto & cell = grid_ptr_->getCell(idx);
     if (cell.is_ground_initialized_) continue;
     // if the cell is empty, skip
@@ -151,7 +152,8 @@ void GridGroundFilter::initializeGround(pcl::PointIndices & out_no_ground_indice
 
     // initialize ground in this cell
     bool is_ground_found = false;
-    PointsCentroid ground_bin;
+    PointsCentroid & ground_bin = ground_bin_buffer_;
+    ground_bin.initialize();
 
     for (const auto & pt : cell.point_list_) {
       const size_t & pt_idx = pt.index;
@@ -360,9 +362,10 @@ void GridGroundFilter::classify(pcl::PointIndices & out_no_ground_indices)
   std::unique_ptr<ScopedTimeTrack> st_ptr;
   if (time_keeper_) st_ptr = std::make_unique<ScopedTimeTrack>(__func__, *time_keeper_);
 
-  // loop over grid cells
-  const auto grid_size = grid_ptr_->getGridSize();
-  for (size_t idx = 0; idx < grid_size; idx++) {
+  // loop over the cells that received points, in ascending index order (as a loop over all
+  // cells, which skips the empty ones); a cell's scan-grid root has a lower index, so it is
+  // classified first
+  for (const int idx : grid_ptr_->getOccupiedCells()) {
     auto & cell = grid_ptr_->getCell(idx);
     // if the cell is empty, skip
     if (cell.isEmpty()) continue;
@@ -375,7 +378,8 @@ void GridGroundFilter::classify(pcl::PointIndices & out_no_ground_indices)
     if (!(prev_cell.is_ground_initialized_)) continue;
 
     // get current cell gradient and intercept
-    std::vector<int> grid_idcs;
+    std::vector<int> & grid_idcs = grid_idcs_buffer_;
+    grid_idcs.clear();
     {
       const int search_count = param_.gnd_grid_buffer_size;
       const int check_cell_idx = cell.scan_grid_root_idx_;
@@ -402,7 +406,8 @@ void GridGroundFilter::classify(pcl::PointIndices & out_no_ground_indices)
     }
 
     {
-      PointsCentroid ground_bin;
+      PointsCentroid & ground_bin = ground_bin_buffer_;
+      ground_bin.initialize();
       if (mode == SegmentationMode::CONTINUOUS) {
         // calculate the gradient and intercept by least square method
         float a, b;
@@ -477,8 +482,8 @@ void GridGroundFilter::process(
   // clear the output indices
   out_no_ground_indices.indices.clear();
 
-  // reset grid cells
-  grid_ptr_->resetCells();
+  // reset grid cells (only the cells that received points in the previous frame)
+  grid_ptr_->resetOccupiedCells();
 
   // 1. assign points to grid cells
   convert();

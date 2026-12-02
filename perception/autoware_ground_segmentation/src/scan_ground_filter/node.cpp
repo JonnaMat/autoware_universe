@@ -348,6 +348,7 @@ void ScanGroundFilterComponent::faster_filter(
   }
 
   pcl::PointIndices no_ground_indices;
+  no_ground_indices.indices.reserve(input->width * input->height);
 
   if (elevation_grid_mode_) {
     grid_ground_filter_ptr_->process(input, no_ground_indices);
